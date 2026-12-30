@@ -1,0 +1,227 @@
+name: Shared Security Pipeline
+
+# Reusable pipeline: other repos call this file. It needs no settings,
+# because it finds the Dockerfile, port and start address by itself.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: Secrets scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install Gitleaks
+        env:
+          VERSION: 8.30.1
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tar.gz" "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+
+      # HEAD = this branch's full history, not every branch in the repo
+      - name: Run Gitleaks (fail on any secret)
+        run: |
+          "$RUNNER_TEMP/gitleaks" git . --log-opts=HEAD --redact --verbose --report-format sarif --report-path gitleaks-results.sarif
+
+      - name: Save the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gitleaks-report
+          path: gitleaks-results.sarif
+
+  semgrep:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep
+    steps:
+      - name: Get the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Semgrep only applies the rules that match the languages it finds
+      - name: Run Semgrep (fail on high)
+        run: >
+          semgrep scan
+          --config p/default
+          --config p/python
+          --severity ERROR
+          --error
+          --sarif --output semgrep-results.sarif
+          .
+
+      - name: Save the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: semgrep-report
+          path: semgrep-results.sarif
+
+  trivy:
+    name: Dependencies and image scan (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Find the Dockerfile
+        id: find
+        run: |
+          FILE=$(find . -name Dockerfile -not -path '*/node_modules/*' -not -path './.git/*' | awk -F/ '{print NF, $0}' | sort -n -k1,1 -k2 | head -n 1 | cut -d' ' -f2-)
+          if [ -z "$FILE" ]; then
+            echo "::warning::No Dockerfile found, so the image scan was skipped."
+          else
+            echo "Using $FILE"
+          fi
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Build the Docker image
+        if: steps.find.outputs.file != ''
+        env:
+          FILE: ${{ steps.find.outputs.file }}
+        run: docker build -t app-under-test:ci -f "$FILE" "$(dirname "$FILE")"
+
+      - name: Report on dependencies
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          format: json
+          output: trivy-dependencies.json
+
+      - name: Report on the image
+        if: steps.find.outputs.file != ''
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: app-under-test:ci
+          scanners: vuln
+          format: json
+          output: trivy-image.json
+
+      - name: Save the reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-report
+          path: |
+            trivy-dependencies.json
+            trivy-image.json
+
+      - name: Check dependencies (fail on high)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Check the image (fail on high)
+        if: ${{ !cancelled() && steps.find.outputs.file != '' }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: app-under-test:ci
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  zap:
+    name: DAST (OWASP ZAP)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Get the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Find the Dockerfile
+        id: find
+        run: |
+          FILE=$(find . -name Dockerfile -not -path '*/node_modules/*' -not -path './.git/*' | awk -F/ '{print NF, $0}' | sort -n -k1,1 -k2 | head -n 1 | cut -d' ' -f2-)
+          if [ -z "$FILE" ]; then
+            echo "::warning::No Dockerfile found, so the live app scan (ZAP) was skipped."
+          else
+            echo "Using $FILE"
+          fi
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Build the Docker image
+        if: steps.find.outputs.file != ''
+        env:
+          FILE: ${{ steps.find.outputs.file }}
+        run: docker build -t app-under-test:ci -f "$FILE" "$(dirname "$FILE")"
+
+      # Starts the app, sees which ports it opened, and keeps the first one that answers like a website
+      - name: Start the app and find its address
+        id: app
+        if: steps.find.outputs.file != ''
+        run: |
+          docker run -d --name app app-under-test:ci
+          EXPOSED=$(docker inspect -f '{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}' app | tr ' ' '\n' | sed -n 's#/tcp$##p')
+          for _ in $(seq 1 60); do
+            PID=$(docker inspect -f '{{.State.Pid}}' app)
+            if [ "$PID" = "0" ]; then
+              echo "::error::The app stopped by itself. Its log is below."
+              docker logs app
+              exit 1
+            fi
+            OPEN=$(sudo nsenter -t "$PID" -n ss -ltnH | awk '{print $4}' | sed 's/.*://' | sort -un || true)
+            # Ports named in the Dockerfile are tried first
+            FIRST=$(echo "$EXPOSED" | grep -Fx "$OPEN" || true)
+            for PORT in $FIRST $OPEN; do
+              for SCHEME in http https; do
+                if sudo nsenter -t "$PID" -n curl --noproxy '*' -ks -o /dev/null --max-time 5 "$SCHEME://localhost:$PORT/"; then
+                  echo "Found the app at $SCHEME://localhost:$PORT"
+                  echo "url=$SCHEME://localhost:$PORT" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+              done
+            done
+            sleep 2
+          done
+          echo "::error::The app started, but no web page answered within 2 minutes. Its log is below."
+          docker logs app
+          exit 1
+
+      # Shares the app's own network, so localhost is the app
+      - name: Run the ZAP full scan
+        if: steps.find.outputs.file != ''
+        env:
+          URL: ${{ steps.app.outputs.url }}
+        run: |
+          mkdir -p zap
+          chmod 777 zap
+          docker run --rm --network container:app -v "$PWD/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable zap-full-scan.py -t "$URL" -m 2 -I -J zap-report.json -r zap-report.html
+
+      - name: Save the app logs
+        if: ${{ always() && steps.find.outputs.file != '' }}
+        run: |
+          mkdir -p zap
+          docker logs app > zap/app-logs.txt 2>&1 || true
+
+      - name: Save the reports
+        if: ${{ always() && steps.find.outputs.file != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zap-report
+          path: zap/
+
+      - name: Check the results (fail on high)
+        if: steps.find.outputs.file != ''
+        run: |
+          jq -r '.site[]?.alerts[]? | "\(.riskdesc)  \(.name)"' zap/zap-report.json | sort -u
+          HIGH=$(jq '[.site[]?.alerts[]? | select(.riskcode == "3")] | length' zap/zap-report.json)
+          echo "High-risk alerts: $HIGH"
+          test "$HIGH" -eq 0
